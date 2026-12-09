@@ -55,15 +55,18 @@ public:
     // wait=true (default) blocks until the frame has been transmitted;
     // wait=false queues it and returns immediately.
     //
-    // The driver holds a pointer to `data` instead of copying it, so when
-    // wait=false (or with sendFromISR below), `data` must stay valid until
-    // the frame is actually sent - use a static/global buffer, not a stack
-    // temporary.
+    // The ESP-IDF driver queues a POINTER to the twai_frame_t (and its data
+    // buffer) when the hardware is busy, instead of copying. Every send (and
+    // sendFromISR below) therefore copies the frame header and up to 8 data
+    // bytes into an internal ring of TX_RING_ slots and the driver
+    // is handed the slot, so `data` may be a stack temporary. This is safe as
+    // long as the driver's tx queue depth (TX_QUEUE_DEPTH) stays below
+    // TX_RING_.
     void send(uint32_t id, uint8_t *data, uint8_t dlc, bool isExtended = false,
               bool isRemote = false, bool wait = true, uint32_t wait_timeout_ms = 1000);
 
-    // ISR-safe, non-blocking send; call only from interrupt context. Same
-    // buffer-lifetime caveat as send(wait=false) above.
+    // ISR-safe, non-blocking send; call only from interrupt context. Frame and
+    // data are copied into the same internal ring as send(wait=false).
     bool sendFromISR(uint32_t id, uint8_t *data, uint8_t dlc, bool isExtended = false, bool isRemote = false);
 
     // Waits up to timeout_ms for a frame. On timeout, returns a
@@ -95,6 +98,30 @@ private:
     // start()/stop(), since bus-off can only happen once the node is
     // actually enabled and there is no harm in the task idling otherwise.
     static void busOffSupervisorTask_(void *arg);
+
+    // Depth of the driver's tx queue (twai_onchip_node_config_t.tx_queue_depth).
+    static constexpr uint8_t TX_QUEUE_DEPTH = 5;
+
+    // TX ring: slots that outlive the driver's queued pointers (see send()).
+    // Must exceed the queue depth + the frame on the wire + the one being
+    // mounted, or a slot could be reused while the driver still points at it.
+    struct TxSlot_
+    {
+        twai_frame_t frame;
+        uint8_t data[8];
+    };
+    static constexpr uint8_t TX_RING_ = 8;
+    static_assert(TX_RING_ > TX_QUEUE_DEPTH + 2,
+                  "TX ring must outnumber the driver tx queue + wire + mounting frames");
+
+    // Fills the next ring slot (thread/ISR-safe via the given claim) and
+    // returns it; the caller transmits &slot->frame.
+    TxSlot_ *fillTxSlot_(uint32_t id, const uint8_t *data, uint8_t dlc, bool isExtended,
+                         bool isRemote, bool fromISR);
+
+    TxSlot_ txRing_[TX_RING_] = {};
+    uint8_t txRingNext_ = 0;
+    portMUX_TYPE txRingMux_ = portMUX_INITIALIZER_UNLOCKED;
 
     twai_node_handle_t node_ = nullptr;
     QueueHandle_t rxQueue_ = nullptr;

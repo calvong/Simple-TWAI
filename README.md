@@ -29,10 +29,11 @@ twai.send(id, data, dlc, false, false, /*wait=*/false);
 bool ok = twai.sendFromISR(id, data, dlc); // call only from interrupt context
 ```
 
-The new TWAI driver holds a pointer to `data` rather than copying it, so when `wait=false`
-(or via `sendFromISR`), `data` **must remain valid until the frame actually goes out on the
-wire** - use a static/global buffer, not a stack temporary that goes out of scope when the
-calling function returns.
+The new TWAI driver queues a pointer to the frame (header and `data`) rather than copying it
+while the hardware is busy. `send` and `sendFromISR` therefore copy the frame and up to 8 data
+bytes into an internal ring of `TX_RING_` slots and hand the driver the slot, so `data` may be
+a stack temporary. The ring must stay deeper than the driver's tx queue (`TX_QUEUE_DEPTH`) plus
+the frame on the wire; a `static_assert` in `simple_twai.h` enforces it.
 
 ## Runtime ID filtering
 

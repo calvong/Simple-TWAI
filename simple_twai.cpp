@@ -32,7 +32,7 @@ SimpleTWAI::SimpleTWAI(uint8_t tx_pin, uint8_t rx_pin, std::string mode, std::st
     node_config.io_cfg.tx = (gpio_num_t)tx_pin;
     node_config.io_cfg.rx = (gpio_num_t)rx_pin;
     node_config.bit_timing.bitrate = bitrate;
-    node_config.tx_queue_depth = 5;
+    node_config.tx_queue_depth = TX_QUEUE_DEPTH;
     node_config.fail_retry_cnt = -1; // Retry until wait_timeout instead of single-shot, like classic CAN.
 
     if (mode == "normal")
@@ -111,15 +111,12 @@ void SimpleTWAI::send(uint32_t id, uint8_t *data, uint8_t dlc, bool isExtended, 
         return;
     }
 
-    twai_frame_t frame = {};
-    frame.header.id = id;
-    frame.header.ide = isExtended;
-    frame.header.rtr = isRemote;
-    frame.header.dlc = dlc;
-    frame.buffer = isRemote ? nullptr : data;
-    frame.buffer_len = isRemote ? 0 : dlc;
+    // The driver may queue a pointer to the frame, so it always lives in the
+    // ring - for wait=true too: when wait_all_done() below times out (no node
+    // ACKing), the frame is still queued after this function returns.
+    TxSlot_ *slot = fillTxSlot_(id, data, dlc, isExtended, isRemote, false);
 
-    esp_err_t err = twai_node_transmit(node_, &frame, wait ? (int)wait_timeout_ms : 0);
+    esp_err_t err = twai_node_transmit(node_, &slot->frame, wait ? (int)wait_timeout_ms : 0);
     if (err != ESP_OK)
     {
         printf("Failed to queue TWAI message: %s\n", esp_err_to_name(err));
@@ -140,15 +137,42 @@ bool SimpleTWAI::sendFromISR(uint32_t id, uint8_t *data, uint8_t dlc, bool isExt
 {
     if (dlc > 8) return false;
 
-    twai_frame_t frame = {};
-    frame.header.id = id;
-    frame.header.ide = isExtended;
-    frame.header.rtr = isRemote;
-    frame.header.dlc = dlc;
-    frame.buffer = isRemote ? nullptr : data;
-    frame.buffer_len = isRemote ? 0 : dlc;
+    TxSlot_ *slot = fillTxSlot_(id, data, dlc, isExtended, isRemote, true);
+    return twai_node_transmit(node_, &slot->frame, 0) == ESP_OK;
+}
 
-    return twai_node_transmit(node_, &frame, 0) == ESP_OK;
+SimpleTWAI::TxSlot_ *SimpleTWAI::fillTxSlot_(uint32_t id, const uint8_t *data, uint8_t dlc,
+                                              bool isExtended, bool isRemote, bool fromISR)
+{
+    // Claim the slot under the lock; fill it after (the ring is deeper than
+    // the queue, so nobody else gets this slot meanwhile).
+    uint8_t idx;
+    if (fromISR) portENTER_CRITICAL_ISR(&txRingMux_);
+    else portENTER_CRITICAL(&txRingMux_);
+    idx = txRingNext_;
+    txRingNext_ = (uint8_t)((txRingNext_ + 1) % TX_RING_);
+    if (fromISR) portEXIT_CRITICAL_ISR(&txRingMux_);
+    else portEXIT_CRITICAL(&txRingMux_);
+
+    TxSlot_ &slot = txRing_[idx];
+    slot.frame = {};
+    slot.frame.header.id = id;
+    slot.frame.header.ide = isExtended;
+    slot.frame.header.rtr = isRemote;
+    slot.frame.header.dlc = dlc;
+    if (isRemote || data == nullptr)
+    {
+        slot.frame.buffer = nullptr;
+        slot.frame.buffer_len = 0;
+    }
+    else
+    {
+        uint8_t n = dlc > 8 ? 8 : dlc;
+        memcpy(slot.data, data, n);
+        slot.frame.buffer = slot.data;
+        slot.frame.buffer_len = n;
+    }
+    return &slot;
 }
 
 SimpleTWAIMsg_t SimpleTWAI::receive(uint16_t timeout_ms, bool *received)
